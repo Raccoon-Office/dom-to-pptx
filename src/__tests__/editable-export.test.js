@@ -3,6 +3,7 @@ import { JSDOM } from 'jsdom';
 import JSZip from 'jszip';
 import PptxGenJS from '../../vendor/pptxgenjs/src/pptxgen';
 import { collectTextParts } from '../utils';
+import { exportToPptx } from '../index';
 
 const drawing = 'http://schemas.openxmlformats.org/drawingml/2006/main';
 
@@ -138,6 +139,72 @@ describe('editable rich text uses one paragraph setting', () => {
         vi.unstubAllGlobals();
         html.window.close();
       }
+    }
+  });
+
+  it('does not duplicate leading HTML breaks on bulleted or numbered list items', async () => {
+    const html = new JSDOM(`
+      <section class="slide" style="position:relative;width:1920px;height:1080px;background:#fff">
+        <ul style="font:24px Arial;color:#111;margin:0;padding-left:24px;list-style-type:disc">
+          <li><br>LeadingBullet</li>
+          <li>NormalBullet</li>
+        </ul>
+        <ol style="font:24px Arial;color:#111;margin:0;padding-left:24px;list-style-type:decimal">
+          <li><br>LeadingNumber</li>
+          <li>NormalNumber</li>
+        </ol>
+      </section>
+    `);
+    vi.stubGlobal('window', html.window);
+    vi.stubGlobal('document', html.window.document);
+    vi.stubGlobal('Node', html.window.Node);
+    const slideEl = html.window.document.querySelector('.slide');
+    const ulEl = html.window.document.querySelector('ul');
+    const olEl = html.window.document.querySelector('ol');
+    const rectFor = (el) => {
+      if (el === slideEl) return { left: 0, top: 0, width: 1920, height: 1080, right: 1920, bottom: 1080 };
+      if (el === ulEl) return { left: 80, top: 80, width: 600, height: 160, right: 680, bottom: 240 };
+      if (el === olEl) return { left: 80, top: 300, width: 600, height: 160, right: 680, bottom: 460 };
+      if (el.tagName === 'LI') return { left: 104, top: 80, width: 576, height: 40, right: 680, bottom: 120 };
+      return { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 };
+    };
+    vi.spyOn(html.window.HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function () {
+      return rectFor(this);
+    });
+    const getStyle = html.window.getComputedStyle.bind(html.window);
+    vi.spyOn(html.window, 'getComputedStyle').mockImplementation((element, pseudo) => getStyle(element, pseudo));
+    vi.spyOn(html.window.HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ fillStyle: '#111111' });
+    try {
+      const blob = await exportToPptx(slideEl, { skipDownload: true, width: 13.333, height: 7.5 });
+      const zip = await JSZip.loadAsync(await blob.arrayBuffer());
+      const xml = await zip.file('ppt/slides/slide1.xml').async('string');
+      const doc = new JSDOM(xml, { contentType: 'text/xml' }).window.document;
+      const paragraphs = [...doc.getElementsByTagNameNS(drawing, 'p')];
+      const byText = (needle) =>
+        paragraphs.find((p) =>
+          [...p.getElementsByTagNameNS(drawing, 't')].map((t) => t.textContent).join('').includes(needle)
+        );
+
+      for (const [needle, markerTag, expectedBreaks] of [
+        ['LeadingBullet', 'buChar', 1],
+        ['NormalBullet', 'buChar', 0],
+        ['LeadingNumber', 'buAutoNum', 1],
+        ['NormalNumber', 'buAutoNum', 0],
+      ]) {
+        const p = byText(needle);
+        expect(p, needle).toBeTruthy();
+        const children = [...p.children].map((c) => c.localName);
+        expect(children[0]).toBe('pPr');
+        expect(p.getElementsByTagNameNS(drawing, markerTag)).toHaveLength(1);
+        expect(p.getElementsByTagNameNS(drawing, 'br')).toHaveLength(expectedBreaks);
+        if (expectedBreaks > 0) {
+          expect(children.slice(0, 4), p.outerHTML).toEqual(['pPr', 'r', 'br', 'r']);
+        }
+      }
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+      html.window.close();
     }
   });
 });

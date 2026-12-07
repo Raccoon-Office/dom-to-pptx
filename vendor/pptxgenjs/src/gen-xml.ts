@@ -1505,16 +1505,37 @@ export function genXmlTextBody(slideObj: ISlideObject | TableCell): string {
           !textObj.text && textObj.options.softBreakBefore
             ? line.find((item) => item.text || !item.options?.softBreakBefore) || textObj
             : textObj;
-        paraSource.options.align = paraSource.options.align || opts.align;
-        paraSource.options.lineSpacing = paraSource.options.lineSpacing || opts.lineSpacing;
-        paraSource.options.lineSpacingMultiple =
-          paraSource.options.lineSpacingMultiple || opts.lineSpacingMultiple;
-        paraSource.options.indentLevel = paraSource.options.indentLevel || opts.indentLevel;
-        paraSource.options.paraSpaceBefore =
-          paraSource.options.paraSpaceBefore || opts.paraSpaceBefore;
-        paraSource.options.paraSpaceAfter =
-          paraSource.options.paraSpaceAfter || opts.paraSpaceAfter;
-        paragraphPropXml = genXmlParagraphProperties(paraSource, false);
+        const paraObj: TextProps =
+          paraSource === textObj
+            ? textObj
+            : {
+                ...paraSource,
+                options: {
+                  ...paraSource.options,
+                  align: textObj.options.align || paraSource.options?.align || opts.align,
+                  lineSpacing:
+                    textObj.options.lineSpacing ||
+                    paraSource.options?.lineSpacing ||
+                    opts.lineSpacing,
+                  lineSpacingMultiple:
+                    textObj.options.lineSpacingMultiple ||
+                    paraSource.options?.lineSpacingMultiple ||
+                    opts.lineSpacingMultiple,
+                  indentLevel:
+                    textObj.options.indentLevel ||
+                    paraSource.options?.indentLevel ||
+                    opts.indentLevel,
+                  paraSpaceBefore:
+                    textObj.options.paraSpaceBefore ||
+                    paraSource.options?.paraSpaceBefore ||
+                    opts.paraSpaceBefore,
+                  paraSpaceAfter:
+                    textObj.options.paraSpaceAfter ||
+                    paraSource.options?.paraSpaceAfter ||
+                    opts.paraSpaceAfter,
+                },
+              };
+        paragraphPropXml = genXmlParagraphProperties(paraObj, false);
         strSlideXml += paragraphPropXml.replace('<a:pPr></a:pPr>', '');
       }
 
