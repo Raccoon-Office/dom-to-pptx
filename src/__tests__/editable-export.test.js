@@ -101,4 +101,43 @@ describe('editable rich text uses one paragraph setting', () => {
     ]], { x: 1, y: 1, w: 6, h: 1 });
     expect(paragraphProperties(await readSlide(pptx))).toHaveLength(2);
   });
+
+  it('preserves leading HTML breaks before text while keeping paragraph properties', async () => {
+    for (const [markup, expectedBreaks, expectMargin] of [
+      ['<p style="font:24px Arial;color:#111;margin-top:20px"><br>标题</p>', 1, true],
+      ['<p style="font:24px Arial;color:#111"><br><br>标题</p>', 2, false],
+    ]) {
+      const html = new JSDOM(markup);
+      vi.stubGlobal('window', html.window);
+      vi.stubGlobal('document', html.window.document);
+      const getStyle = html.window.getComputedStyle.bind(html.window);
+      vi.spyOn(html.window, 'getComputedStyle').mockImplementation(element => getStyle(element));
+      vi.spyOn(html.window.HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ fillStyle: '#111111' });
+      try {
+        const element = html.window.document.querySelector('p');
+        const parts = collectTextParts(element, html.window.getComputedStyle(element), 1);
+        const pptx = new PptxGenJS();
+        pptx.addSlide().addText(parts, { x: 1, y: 1, w: 6, h: 2 });
+        const document = await readSlide(pptx);
+        const [properties] = paragraphProperties(document);
+        const paragraph = properties.parentElement;
+        const children = [...paragraph.children].map(child => child.localName);
+        const firstRun = children.indexOf('r');
+        expect(firstRun).toBeGreaterThan(expectedBreaks);
+        expect(children.slice(1, 1 + expectedBreaks)).toEqual(Array(expectedBreaks).fill('br'));
+        expect(document.getElementsByTagNameNS(drawing, 'br')).toHaveLength(expectedBreaks);
+        if (expectMargin) {
+          const before = document.getElementsByTagNameNS(drawing, 'spcBef');
+          expect(before).toHaveLength(1);
+          expect(before[0].firstElementChild.getAttribute('val')).toBe('1500');
+        }
+        expect([...document.getElementsByTagNameNS(drawing, 't')].map(t => t.textContent).join(''))
+          .toBe('标题');
+      } finally {
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+        html.window.close();
+      }
+    }
+  });
 });
