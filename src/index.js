@@ -9,6 +9,7 @@ const PptxGenJS = PptxGenJSImport?.default ?? PptxGenJSImport;
 
 import {
   parseColor,
+  resolvePptxFontFace,
   getTextStyle,
   isTextContainer,
   getVisibleShadow,
@@ -102,6 +103,11 @@ export async function exportToPptx(target, options = {}) {
       continue;
     }
     const slide = pptx.addSlide();
+    const notes = [
+      options._slideNotes?.[pptx.slides.length - 1],
+      pptx.slides.length === 1 ? options._deckResearchNotes : null,
+    ].filter(Boolean);
+    if (notes.length) slide.addNotes(notes.join('\n\n'));
     await processSlide(root, slide, pptx, extendedOptions);
   }
 
@@ -190,6 +196,202 @@ export async function exportToPptx(target, options = {}) {
  * @param {PptxGenJS.Slide} slide - The PPTX slide object to add content to.
  * @param {PptxGenJS} pptx - The main PPTX instance.
  */
+function normalizeNativeChartSpec(rawSpec) {
+  const spec = rawSpec && typeof rawSpec === 'object' ? rawSpec : {};
+  if (Array.isArray(spec.data)) {
+    return {
+      type: spec.orientation === 'vertical' ? 'column' : 'bar',
+      categories: spec.data.map((item) => String((item && item.label) || '')),
+      series: [{
+        name: String(spec.series || '数值'),
+        values: spec.data.map((item) => Number(item && item.value) || 0),
+      }],
+      legend: 'off',
+      show_values: 'on',
+      stacked: 'off',
+    };
+  }
+  const categories = Array.isArray(spec.categories)
+    ? spec.categories.map((value) => String(value == null ? '' : value))
+    : [];
+  const series = (Array.isArray(spec.series) ? spec.series : []).map((item, index) => ({
+    name: String((item && item.name) || `系列 ${index + 1}`),
+    values: categories.map((_, valueIndex) => {
+      const value = item && Array.isArray(item.values) ? item.values[valueIndex] : 0;
+      const parsed = Number(value);
+      return Number.isFinite(parsed) ? parsed : 0;
+    }),
+  }));
+  return {
+    type: ['bar', 'column', 'line', 'area', 'pie', 'donut', 'radar'].includes(spec.type)
+      ? spec.type
+      : 'column',
+    categories,
+    series,
+    legend: ['auto', 'on', 'off'].includes(spec.legend) ? spec.legend : 'auto',
+    show_values: ['auto', 'on', 'off'].includes(spec.show_values) ? spec.show_values : 'auto',
+    stacked: spec.stacked === 'on' ? 'on' : 'off',
+    style_profile: ['cool-ordinal', 'botanical-categorical', 'ink-focus'].includes(spec.style_profile)
+      ? spec.style_profile
+      : 'cool-ordinal',
+    reading_mode: ['glance', 'editorial'].includes(spec.reading_mode)
+      ? spec.reading_mode
+      : 'glance',
+  };
+}
+
+function chartCssColor(element, variableName, fallback) {
+  try {
+    const value = window.getComputedStyle(element).getPropertyValue(variableName).trim();
+    const parsed = parseColor(value);
+    return parsed && parsed.hex ? parsed.hex : fallback;
+  } catch (_error) {
+    return fallback;
+  }
+}
+
+function chartAttributePalette(element, background, fallback) {
+  const hex = String(background || '').replace(/^#/, '');
+  const channels = /^[0-9a-f]{6}$/i.test(hex)
+    ? [0, 2, 4].map((index) => parseInt(hex.slice(index, index + 2), 16) / 255)
+    : [1, 1, 1];
+  const luminance = 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  const attribute = luminance < 0.28
+    ? 'data-chart-palette-dark'
+    : 'data-chart-palette-light';
+  const colors = String(element.getAttribute(attribute) || '')
+    .split(',')
+    .map((value) => parseColor(value.trim()))
+    .filter((value) => value && value.hex)
+    .map((value) => value.hex)
+    .slice(0, 4);
+  return colors.length >= 3 ? colors : fallback;
+}
+
+function addNativeCharts(root, slide, pptx, layoutConfig) {
+  const chartRoots = Array.from(
+    root.querySelectorAll('[data-pptx-chart][data-native-chart="true"]')
+  );
+  chartRoots.forEach((chartRoot) => {
+    const encoded = chartRoot.getAttribute('data-chart-spec');
+    if (!encoded) return;
+    let spec;
+    try {
+      spec = normalizeNativeChartSpec(JSON.parse(encoded));
+    } catch (error) {
+      console.warn('Skipping invalid native chart spec', error);
+      return;
+    }
+    if (!spec.categories.length || !spec.series.length) return;
+
+    const rect = chartRoot.getBoundingClientRect();
+    const x = (rect.x - layoutConfig.rootX) * PX_TO_INCH * layoutConfig.scale + layoutConfig.offX;
+    const y = (rect.y - layoutConfig.rootY) * PX_TO_INCH * layoutConfig.scale + layoutConfig.offY;
+    const w = rect.width * PX_TO_INCH * layoutConfig.scale;
+    const h = rect.height * PX_TO_INCH * layoutConfig.scale;
+    const typeMap = {
+      bar: pptx.ChartType.bar,
+      column: pptx.ChartType.bar,
+      line: pptx.ChartType.line,
+      area: pptx.ChartType.area,
+      pie: pptx.ChartType.pie,
+      donut: pptx.ChartType.doughnut,
+      radar: pptx.ChartType.radar,
+    };
+    const showLegend = spec.legend === 'on' ||
+      (spec.legend === 'auto' && (spec.series.length > 1 || ['pie', 'donut'].includes(spec.type)));
+    const showValues = spec.show_values === 'on' ||
+      (spec.show_values === 'auto' && ['bar', 'column', 'pie', 'donut'].includes(spec.type));
+    const primary = chartCssColor(chartRoot, '--deck-primary', '1E2BFA');
+    const text = chartCssColor(chartRoot, '--deck-text', '111111');
+    const muted = chartCssColor(chartRoot, '--deck-muted', '6B6B6B');
+    const border = chartCssColor(chartRoot, '--deck-border', 'D1D2C8');
+    const background = chartCssColor(chartRoot, '--deck-bg', 'FDFAE7');
+    const chartColors = chartAttributePalette(
+      chartRoot,
+      background,
+      [primary, '6B75FF', text, muted]
+    );
+    const chartText = [...spec.categories, ...spec.series.map((item) => item.name)].join(' ');
+    const displayFont = resolvePptxFontFace(
+      window.getComputedStyle(chartRoot).getPropertyValue('--deck-display').trim() || 'Arial',
+      chartText
+    );
+    const bodyFont = resolvePptxFontFace(
+      window.getComputedStyle(chartRoot).getPropertyValue('--deck-body').trim() || 'Arial',
+      chartText
+    );
+    const data = spec.series.map((item) => ({
+      name: item.name,
+      labels: spec.categories,
+      values: item.values,
+    }));
+    const options = {
+      x,
+      y,
+      w,
+      h,
+      showTitle: false,
+      showLegend,
+      legendPos: 'b',
+      legendFontFace: bodyFont,
+      legendFontSize: 10,
+      legendColor: muted,
+      showValue: showValues,
+      showCatName: ['pie', 'donut'].includes(spec.type) && showValues,
+      showPercent: false,
+      dataLabelColor: text,
+      dataLabelFormatCode: spec.series.every(item => item.values.every(Number.isInteger)) ? '0' : 'General',
+      dataLabelPosition: ['bar', 'column'].includes(spec.type) ? 'outEnd' : undefined,
+      catAxisLabelFontFace: bodyFont,
+      catAxisLabelFontSize: 10,
+      catAxisLabelColor: text,
+      valAxisLabelFontFace: bodyFont,
+      valAxisLabelFontSize: 9,
+      valAxisLabelColor: muted,
+      catAxisLineColor: border,
+      valAxisLineColor: border,
+      valGridLine: { color: border, transparency: 35 },
+      chartColors: spec.series.length === 1 && ['bar', 'column'].includes(spec.type) && spec.style_profile === 'cool-ordinal'
+        ? [chartColors[0]] : chartColors,
+      showCatAxisTitle: false,
+      showValAxisTitle: false,
+      showBorder: false,
+      varyColors: spec.series.length === 1 && spec.style_profile !== 'cool-ordinal' && ['bar', 'column'].includes(spec.type),
+      showLine: ['line', 'area', 'radar'].includes(spec.type),
+      lineSize: spec.reading_mode === 'editorial' ? 1.5 : 2.5,
+      showMarker: ['line', 'area'].includes(spec.type),
+      markerSize: spec.reading_mode === 'editorial' ? 4 : 6,
+      holeSize: spec.type === 'donut' ? 58 : undefined,
+      barDir: spec.type === 'bar' ? 'bar' : 'col',
+      barGrouping: spec.stacked === 'on' ? 'stacked' : 'clustered',
+      fontFace: displayFont,
+    };
+    if (spec.type === 'bar') {
+      options.catAxisOrientation = 'maxMin';
+      options.catAxisCrossesAt = 'max';
+      options.valAxisLabelPos = 'nextTo';
+    }
+    if (spec.type === 'bar' || spec.type === 'column') {
+      const canvas = chartRoot.querySelector('[data-chart-canvas]');
+      const chart = canvas && window.echarts?.getInstanceByDom(canvas);
+      const valueScale = chart?.getModel()?.getComponent(spec.type === 'bar' ? 'xAxis' : 'yAxis')?.axis?.scale;
+      const extent = valueScale?.getExtent();
+      if (Array.isArray(extent) && extent.length === 2 && extent.every(Number.isFinite) && extent[1] > extent[0]) {
+        options.valAxisMinVal = extent[0];
+        options.valAxisMaxVal = extent[1];
+        const ticks = valueScale.getTicks();
+        const unit = ticks.length > 1 ? ticks[1].value - ticks[0].value : 0;
+        if (Number.isFinite(unit) && unit > 0) options.valAxisMajorUnit = unit;
+      }
+    }
+    Object.keys(options).forEach((key) => {
+      if (options[key] === undefined) delete options[key];
+    });
+    slide.addChart(typeMap[spec.type], data, options);
+  });
+}
+
 async function processSlide(root, slide, pptx, globalOptions = {}) {
   const rootRect = root.getBoundingClientRect();
   const PPTX_WIDTH_IN = globalOptions._slideWidth || 10;
@@ -227,6 +429,9 @@ async function processSlide(root, slide, pptx, globalOptions = {}) {
         nodeStyle.visibility === 'hidden' ||
         nodeStyle.opacity === '0'
       ) {
+        return;
+      }
+      if (node.matches('[data-pptx-chart][data-native-chart="true"]')) {
         return;
       }
       if (nodeStyle.zIndex !== 'auto') {
@@ -293,6 +498,7 @@ async function processSlide(root, slide, pptx, globalOptions = {}) {
         x: item.options.x,
         y: item.options.y,
         w: item.options.w,
+        rowH: item.tableData.rowHeights,
         colW: item.tableData.colWidths, // Essential for correct layout
         autoPage: false,
         // Remove default table styles so our extracted CSS applies cleanly
@@ -300,6 +506,9 @@ async function processSlide(root, slide, pptx, globalOptions = {}) {
         fill: { color: 'FFFFFF', transparency: 100 },
       });
     }
+  }
+  if (globalOptions.nativeCharts !== false) {
+    addNativeCharts(root, slide, pptx, layoutConfig);
   }
 }
 
@@ -535,7 +744,7 @@ function prepareRenderItem(
           textParts: [
             {
               text: textContent,
-              options: getTextStyle(style, config.scale),
+              options: getTextStyle(style, config.scale, textContent),
             },
           ],
           options: { x, y, w: unrotatedW, h: unrotatedH, margin: 0, autoFit: true },
@@ -762,6 +971,12 @@ function prepareRenderItem(
           const mb = parseFloat(liStyle.marginBottom) || 0;
           if (mt > 0) ptBefore = mt * 0.75 * config.scale;
           if (mb > 0) ptAfter = mb * 0.75 * config.scale;
+          if (style.display === 'flex' && style.flexDirection === 'column' && index < liChildren.length - 1) {
+            const nextStyle = window.getComputedStyle(liChildren[index + 1]);
+            const gap = (parseFloat(style.rowGap) || 0) + (parseFloat(liStyle.paddingBottom) || 0)
+              + (parseFloat(nextStyle.paddingTop) || 0);
+            ptAfter += gap * 0.75 * config.scale;
+          }
         }
 
         if (ptBefore > 0) parts[0].options.paraSpaceBefore = ptBefore;
@@ -938,10 +1153,12 @@ function prepareRenderItem(
   const borderTopLeftRadius = parseFloat(style.borderTopLeftRadius) || 0;
   const borderTopRightRadius = parseFloat(style.borderTopRightRadius) || 0;
 
+  // Use epsilon comparison to avoid floating point precision issues
+  const EPSILON = 0.5;
   const hasPartialBorderRadius =
-    borderTopLeftRadius !== borderTopRightRadius ||
-    borderTopLeftRadius !== borderBottomRightRadius ||
-    borderTopLeftRadius !== borderBottomLeftRadius;
+    Math.abs(borderTopLeftRadius - borderTopRightRadius) > EPSILON ||
+    Math.abs(borderTopLeftRadius - borderBottomRightRadius) > EPSILON ||
+    Math.abs(borderTopLeftRadius - borderBottomLeftRadius) > EPSILON;
 
   // --- PRIORITY SVG: Solid Fill with Partial Border Radius (Vector Cone/Tab) ---
   // Fix for "missing cone": Prioritize SVG vector generation over Raster Canvas for simple shapes with partial radii.
@@ -961,17 +1178,21 @@ function prepareRenderItem(
       bl: parseFloat(style.borderBottomLeftRadius) || 0,
     });
 
-    return {
-      items: [
-        {
-          type: 'image',
-          zIndex,
-          domOrder,
-          options: { data: shapeSvg, x, y, w, h, rotate: rotation },
-        },
-      ],
-      stopRecursion: true, // Treat as leaf
-    };
+    // If generateCustomShapeSVG returns null (full circle case), let the ellipse logic handle it
+    if (shapeSvg) {
+      return {
+        items: [
+          {
+            type: 'image',
+            zIndex,
+            domOrder,
+            options: { data: shapeSvg, x, y, w, h, rotate: rotation },
+          },
+        ],
+        stopRecursion: true, // Treat as leaf
+      };
+    }
+    // shapeSvg is null - fall through to standard ellipse logic below
   }
 
   // --- ASYNC JOB: Clipped Divs via Canvas ---
@@ -1036,6 +1257,10 @@ function prepareRenderItem(
     const textParts = [];
     let trimNextLeading = false;
 
+    // Detect gap between flex/inline children so we can inject spacing in PPTX text runs.
+    const parentIsFlex = style.display === 'flex' || style.display === 'inline-flex';
+    const parentGapPx = parentIsFlex ? (parseFloat(style.gap) || parseFloat(style.columnGap) || 0) : 0;
+
     node.childNodes.forEach((child, index) => {
       // Handle <br> tags
       if (child.tagName === 'BR') {
@@ -1047,15 +1272,53 @@ function prepareRenderItem(
           }
         }
 
-        textParts.push({ text: '', options: { breakLine: true } });
+        textParts.push({ text: '', options: { softBreakBefore: true } });
 
         // 2. Signal to trim leading space from the *next* text part
         trimNextLeading = true;
         return;
       }
 
-      let textVal = child.nodeType === 3 ? child.nodeValue : child.textContent;
-      let nodeStyle = child.nodeType === 1 ? window.getComputedStyle(child) : style;
+      if (child.nodeType === 1) {
+        const childParts = collectTextParts(child, style, config.scale);
+        const firstTextPart = childParts.find((part) => part.text && typeof part.text === 'string');
+        const lastTextPart = [...childParts]
+          .reverse()
+          .find((part) => part.text && typeof part.text === 'string');
+
+        if (index === 0 && firstTextPart) firstTextPart.text = firstTextPart.text.trimStart();
+        if (trimNextLeading && firstTextPart) {
+          firstTextPart.text = firstTextPart.text.trimStart();
+          trimNextLeading = false;
+        }
+        if (index === node.childNodes.length - 1 && lastTextPart) {
+          lastTextPart.text = lastTextPart.text.trimEnd();
+        }
+
+        const visibleParts = childParts.filter(
+          (part) => part.options?.breakLine || part.options?.softBreakBefore || (part.text && part.text.length > 0)
+        );
+        if (visibleParts.length > 0) {
+          const nodeStyle = window.getComputedStyle(child);
+          if (textParts.length > 0 && firstTextPart) {
+            const marginLeft = parseFloat(nodeStyle.marginLeft) || 0;
+            const prevChild = node.childNodes[index - 1];
+            const prevMarginRight = (prevChild && prevChild.nodeType === 1)
+              ? (parseFloat(window.getComputedStyle(prevChild).marginRight) || 0)
+              : 0;
+            const totalGap = marginLeft + prevMarginRight + parentGapPx;
+            if (totalGap > 0) {
+              textParts.push({ text: ' ', options: getTextStyle(style, config.scale) });
+            }
+          }
+
+          textParts.push(...visibleParts);
+        }
+        return;
+      }
+
+      let textVal = child.nodeValue;
+      let nodeStyle = style;
       textVal = textVal.replace(/[\n\r\t]+/g, ' ').replace(/\s{2,}/g, ' ');
 
       // Trimming logic
@@ -1070,7 +1333,7 @@ function prepareRenderItem(
       if (nodeStyle.textTransform === 'lowercase') textVal = textVal.toLowerCase();
 
       if (textVal.length > 0) {
-        const textOpts = getTextStyle(nodeStyle, config.scale);
+        const textOpts = getTextStyle(nodeStyle, config.scale, textVal);
 
         // BUG FIX: Numbers 1 and 2 having background.
         // If this is a naked Text Node (nodeType 3), it inherits style from the parent container.
@@ -1096,7 +1359,15 @@ function prepareRenderItem(
 
       let padding = getPadding(style, config.scale);
 
-      textPayload = { text: textParts, align, valign, inset: padding };
+      // These measured fields already carry browser-selected line breaks.
+      // Keep their outer placement without repeating block margins per line.
+      if (node.hasAttribute('data-pptx-preserve-lines')) {
+        for (const part of textParts) {
+          delete part.options.paraSpaceBefore;
+          delete part.options.paraSpaceAfter;
+        }
+      }
+      textPayload = { text: textParts, align, valign, margin: padding };
     }
   }
 
@@ -1195,10 +1466,9 @@ function prepareRenderItem(
           h,
           align: textPayload.align,
           valign: textPayload.valign,
-          inset: textPayload.inset,
+          margin: textPayload.margin,
           rotate: rotation,
-          margin: 0,
-          wrap: true,
+          wrap: !/^(nowrap|pre)$/.test(style.whiteSpace),
           autoFit: true,
           vert: writingModeVert,
         },
@@ -1228,8 +1498,9 @@ function prepareRenderItem(
     const transparency = (1 - finalAlpha) * 100;
     const useSolidFill = bgColorObj.hex && !isImageWrapper;
 
+    let shapeSvg = null;
     if (hasPartialBorderRadius && useSolidFill && !textPayload) {
-      const shapeSvg = generateCustomShapeSVG(
+      shapeSvg = generateCustomShapeSVG(
         widthPx,
         heightPx,
         bgColorObj.hex,
@@ -1242,13 +1513,19 @@ function prepareRenderItem(
         }
       );
 
-      items.push({
-        type: 'image',
-        zIndex,
-        domOrder,
-        options: { data: shapeSvg, x, y, w, h, rotate: rotation },
-      });
-    } else {
+      // Only add SVG image if not a full circle (null means use ellipse instead)
+      if (shapeSvg) {
+        items.push({
+          type: 'image',
+          zIndex,
+          domOrder,
+          options: { data: shapeSvg, x, y, w, h, rotate: rotation },
+        });
+      }
+    }
+
+    // Handle standard shapes (ellipse for full circles, roundRect for partial radii)
+    if (!shapeSvg) {
       const shapeOpts = {
         x,
         y,
@@ -1304,9 +1581,8 @@ function prepareRenderItem(
           rotate: rotation,
           align: textPayload.align,
           valign: textPayload.valign,
-          inset: textPayload.inset,
-          margin: 0,
-          wrap: true,
+          margin: textPayload.margin,
+          wrap: !/^(nowrap|pre)$/.test(style.whiteSpace),
           autoFit: true,
           vert: writingModeVert,
         };
@@ -1317,7 +1593,7 @@ function prepareRenderItem(
           textParts: textPayload.text,
           options: textOptions,
         });
-      } else if (!hasPartialBorderRadius) {
+      } else if (!hasPartialBorderRadius || shapeSvg === null) {
         items.push({
           type: 'shape',
           zIndex,

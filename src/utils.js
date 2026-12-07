@@ -37,6 +37,7 @@ function getTableBorder(style, side, scale) {
 export function extractTableData(node, scale) {
   const rows = [];
   const colWidths = [];
+  const rowHeights = [];
 
   // 1. Calculate Column Widths based on the first row of cells
   // We look at the first <tr>'s children to determine visual column widths.
@@ -78,7 +79,7 @@ export function extractTableData(node, scale) {
           : cell.innerText.replace(/[\n\r\t]+/g, ' ').trim();
 
       // A. Text Style
-      const textStyle = getTextStyle(style, scale);
+      const textStyle = getTextStyle(style, scale, cell.textContent || '');
 
       // B. Cell Background
       let bg = parseColor(style.backgroundColor);
@@ -104,14 +105,14 @@ export function extractTableData(node, scale) {
       // D. Padding (Margins in PPTX)
       // CSS Padding px -> PPTX Margin pt
       const padding = getPadding(style, scale);
-      // getPadding returns [top, right, bottom, left] in inches relative to scale
-      // PptxGenJS expects points (pt) for margin: [t, r, b, l]
-      // or discrete properties. Let's use discrete for clarity.
+      // getPadding returns [left, right, bottom, top] (for text box compat).
+      // Table cells use TRBL order: [top, right, bottom, left].
+      // Remap: padding[3]=top, padding[1]=right, padding[2]=bottom, padding[0]=left.
       const margin = [
-        padding[0] * 72 + vSpacePt / 2, // top
-        padding[1] * 72 + hSpacePt / 2, // right
-        padding[2] * 72 + vSpacePt / 2, // bottom
-        padding[3] * 72 + hSpacePt / 2, // left
+        padding[3] + vSpacePt / 2, // top
+        padding[1] + hSpacePt / 2, // right
+        padding[2] + vSpacePt / 2, // bottom
+        padding[0] + hSpacePt / 2, // left
       ];
 
       // E. Borders
@@ -134,7 +135,7 @@ export function extractTableData(node, scale) {
           fill: fill,
           align: align,
           valign: valign,
-          margin: margin,
+          margin: margin.map(value => value / 72),
 
           rowspan: parseInt(cell.getAttribute('rowspan')) || null,
           colspan: parseInt(cell.getAttribute('colspan')) || null,
@@ -146,10 +147,11 @@ export function extractTableData(node, scale) {
 
     if (rowData.length > 0) {
       rows.push(rowData);
+      rowHeights.push(tr.getBoundingClientRect().height * (1 / 96) * scale);
     }
   });
 
-  return { rows, colWidths };
+  return { rows, colWidths, rowHeights };
 }
 
 // Checks if any parent element has overflow: hidden which would clip this element
@@ -317,6 +319,20 @@ export function generateCompositeBorderSVG(w, h, radius, sides) {
 export function generateCustomShapeSVG(w, h, color, opacity, radii) {
   let { tl, tr, br, bl } = radii;
 
+  // If all radii are equal and form a complete circle (square with r = side/2),
+  // return null to let caller use ellipse shape instead of SVG
+  const EPSILON = 0.5;
+  const minSide = Math.min(w, h);
+  if (
+    Math.abs(tl - tr) < EPSILON &&
+    Math.abs(tl - br) < EPSILON &&
+    Math.abs(tl - bl) < EPSILON &&
+    Math.abs(w - h) < EPSILON &&
+    tl >= minSide / 2 - EPSILON
+  ) {
+    return null;
+  }
+
   // Clamp radii using CSS spec logic (avoid overlap)
   const factor = Math.min(
     w / (tl + tr) || Infinity,
@@ -333,22 +349,22 @@ export function generateCustomShapeSVG(w, h, color, opacity, radii) {
   }
 
   const path = `
-    M ${tl} 0
-    L ${w - tr} 0
-    A ${tr} ${tr} 0 0 1 ${w} ${tr}
-    L ${w} ${h - br}
-    A ${br} ${br} 0 0 1 ${w - br} ${h}
-    L ${bl} ${h}
-    A ${bl} ${bl} 0 0 1 0 ${h - bl}
-    L 0 ${tl}
-    A ${tl} ${tl} 0 0 1 ${tl} 0
-    Z
-  `;
+  M ${tl} 0
+  L ${w - tr} 0
+  A ${tr} ${tr} 0 0 1 ${w} ${tr}
+  L ${w} ${h - br}
+  A ${br} ${br} 0 0 1 ${w - br} ${h}
+  L ${bl} ${h}
+  A ${bl} ${bl} 0 0 1 0 ${h - bl}
+  L 0 ${tl}
+  A ${tl} ${tl} 0 0 1 ${tl} 0
+  Z
+`;
 
   const svg = `
-    <svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">
-      <path d="${path}" fill="#${color}" fill-opacity="${opacity}" />
-    </svg>`;
+  <svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">
+    <path d="${path}" fill="#${color}" fill-opacity="${opacity}" />
+  </svg>`;
 
   return 'data:image/svg+xml;base64,' + btoa(svg);
 }
@@ -415,12 +431,16 @@ export function parseColor(str) {
 }
 
 export function getPadding(style, scale) {
-  const pxToInch = 1 / 96;
+  // PptxGenJS `margin` expects points (pt). CSS px to pt: 1px = 0.75pt.
+  // IMPORTANT: Despite docs claiming TRBL order, PptxGenJS source (gen-xml.ts)
+  // actually maps: margin[0]→lIns, [1]→rIns, [2]→bIns, [3]→tIns.
+  // So the correct order is [left, right, bottom, top].
+  const pxToPt = 0.75;
   return [
-    (parseFloat(style.paddingTop) || 0) * pxToInch * scale,
-    (parseFloat(style.paddingRight) || 0) * pxToInch * scale,
-    (parseFloat(style.paddingBottom) || 0) * pxToInch * scale,
-    (parseFloat(style.paddingLeft) || 0) * pxToInch * scale,
+    (parseFloat(style.paddingLeft) || 0) * pxToPt * scale,
+    (parseFloat(style.paddingRight) || 0) * pxToPt * scale,
+    (parseFloat(style.paddingBottom) || 0) * pxToPt * scale,
+    (parseFloat(style.paddingTop) || 0) * pxToPt * scale,
   ];
 }
 
@@ -431,7 +451,20 @@ export function getSoftEdges(filterStr, scale) {
   return null;
 }
 
-export function getTextStyle(style, scale) {
+const CJK_TEXT_PATTERN = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]/;
+const CJK_FONT_PATTERN = /pingfang|microsoft yahei|noto sans (?:cjk|sc|tc)|source han sans|hiragino sans gb|heiti|dengxian|simhei|simsun|wenquanyi|arial unicode/i;
+
+export function resolvePptxFontFace(fontFamily, text = '') {
+  const families = String(fontFamily || '')
+    .split(',')
+    .map((family) => family.trim().replace(/^['"]|['"]$/g, ''))
+    .filter(Boolean);
+  const primary = families[0] || 'Arial';
+  if (!CJK_TEXT_PATTERN.test(String(text || ''))) return primary;
+  return families.find((family) => CJK_FONT_PATTERN.test(family)) || primary;
+}
+
+export function getTextStyle(style, scale, text = '') {
   let colorObj = parseColor(style.color);
 
   const bgClip = style.webkitBackgroundClip || style.backgroundClip;
@@ -465,16 +498,13 @@ export function getTextStyle(style, scale) {
   // Convert CSS margins (px) to PPTX Paragraph Spacing (pt).
   let paraSpaceBefore = 0;
   let paraSpaceAfter = 0;
-
   const mt = parseFloat(style.marginTop) || 0;
   const mb = parseFloat(style.marginBottom) || 0;
-
   if (mt > 0) paraSpaceBefore = mt * 0.75 * scale;
   if (mb > 0) paraSpaceAfter = mb * 0.75 * scale;
-
   return {
     color: colorObj.hex || '000000',
-    fontFace: style.fontFamily.split(',')[0].replace(/['"]/g, ''),
+    fontFace: resolvePptxFontFace(style.fontFamily, text),
     fontSize: Math.floor(fontSizePx * 0.75 * scale * 10) / 10,
     bold: parseInt(style.fontWeight) >= 600,
     italic: style.fontStyle === 'italic',
@@ -505,7 +535,18 @@ export function isTextContainer(node) {
   const children = Array.from(node.children);
   if (children.length === 0) return true;
 
+  // Flex containers rely on the flex engine for child layout (gap, direction,
+  // justify-content, align-items). These spatial relationships cannot be
+  // expressed inside a single PPTX text box. Let children render independently
+  // so each gets its own bounding rect and shape.
+  if (children.length > 0) {
+    const display = window.getComputedStyle(node).display;
+    if (display === 'flex' || display === 'inline-flex') return false;
+  }
+
   const isSafeInline = (el) => {
+    if (el.tagName === 'BR') return true;
+
     // 1. Reject Web Components / Custom Elements
     if (el.tagName.includes('-')) return false;
     // 2. Reject Explicit Images/SVGs
@@ -537,6 +578,12 @@ export function isTextContainer(node) {
     );
     const isInlineDisplay = display.includes('inline');
 
+    // If display is explicitly block-level (block, flex, grid, etc.), the element
+    // is not inline regardless of its tag name. It will occupy its own line/box.
+    const isBlockDisplay = display === 'block' || display === 'flex' || display === 'inline-flex'
+      || display === 'grid' || display === 'inline-grid' || display === 'table';
+    if (isBlockDisplay) return false;
+
     if (!isInlineTag && !isInlineDisplay) return false;
 
     // 5. Structural Styling Check
@@ -545,13 +592,6 @@ export function isTextContainer(node) {
     const hasVisibleBg = bgColor.hex && bgColor.opacity > 0;
     const hasBorder =
       parseFloat(style.borderWidth) > 0 && parseColor(style.borderColor).opacity > 0;
-
-    if (hasVisibleBg || hasBorder) {
-      // Relaxed check: Allow inline elements with background/border to be treated as text.
-      // They will be rendered as highlighted text runs (no border support in text runs though).
-      // This preserves text flow for "badges".
-      // return false;
-    }
 
     // 4. Check for empty shapes (visual objects without text, like dots)
     const hasContent = el.textContent.trim().length > 0;
@@ -1039,7 +1079,7 @@ export function collectTextParts(node, parentStyle, scale) {
       if (cleanContent.trim()) {
         parts.push({
           text: cleanContent + ' ', // Add space after icon
-          options: getTextStyle(window.getComputedStyle(node), scale),
+          options: getTextStyle(window.getComputedStyle(node), scale, cleanContent),
         });
       }
     }
@@ -1069,7 +1109,7 @@ export function collectTextParts(node, parentStyle, scale) {
 
         parts.push({
           text: val,
-          options: getTextStyle(styleToUse, scale),
+          options: getTextStyle(styleToUse, scale, val),
         });
       }
     } else if (child.nodeType === 1) {
@@ -1080,7 +1120,7 @@ export function collectTextParts(node, parentStyle, scale) {
             lastPart.text = lastPart.text.trimEnd();
           }
         }
-        parts.push({ text: '', options: { breakLine: true } });
+        parts.push({ text: '', options: { softBreakBefore: true } });
         trimNextLeading = true;
       } else {
         const isBlock = ['DIV', 'P', 'LI'].includes(child.tagName);
