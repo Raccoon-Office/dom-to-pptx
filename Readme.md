@@ -353,3 +353,30 @@ MIT © [Atharva Dharmendra Jagtap](https://github.com/atharva9167j) and `dom-to-
 ## Acknowledgements
 
 This project is built on top of [PptxGenJS](https://github.com/gitbrent/PptxGenJS). Huge thanks to the PptxGenJS maintainers and all contributors — dom-to-pptx leverages and extends their excellent work on PPTX generation.
+
+## Maintaining the Raccoon editable exporter
+
+The Raccoon source is maintained in this repository. Update `src/index.js`
+and `src/utils.js` for DOM layout, native chart and text conversion behavior.
+The pinned PptxGenJS 3.12.0 TypeScript source is in `vendor/pptxgenjs`;
+its provenance and local paragraph/font changes are documented there.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm test
+pnpm build
+```
+
+Both the library outputs and the browser bundle compile the pinned PptxGenJS
+source. No step edits an installed dependency or patches the generated bundle.
+The browser build also emits `dist/dom-to-pptx.bundle.json`, which binds the
+bundle hash to the source tree, lockfile and required export fixes. Browser
+polyfill paths are relative to the project root so the bundle does not retain
+the build machine's absolute checkout path.
+
+When updating Box-Agent, copy **both** `dist/dom-to-pptx.bundle.js` and
+`dist/dom-to-pptx.bundle.json` to its PPT skill's `scripts` directory. Keep
+the bundle in the skill: end users do not need this source checkout or build
+tools. The HTML exporter verifies the companion manifest before executing it.
+Run Box-Agent's native chart, list, table, font, note and layout regressions
+against the generated files before delivering the update.
