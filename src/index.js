@@ -930,16 +930,21 @@ function prepareRenderItem(
         // To support ::marker styles (color, size) that differ from the text, we create
         // a "dummy" text run at the start of the list item that carries the bullet configuration.
         if (bullet) {
-          const firstPartInfo = parts[0].options;
+          const firstPartInfo = (parts.find((p) => p.text) || parts[0]).options;
+          const {
+            softBreakBefore: _ignoredSoftBreak,
+            breakLine: _ignoredBreakLine,
+            ...baseBulletOptions
+          } = firstPartInfo;
 
           // Create a dummy run. We use a Zero Width Space to ensure it's rendered but invisible.
           // This "run" will hold the bullet and its specific color/size.
           const bulletRun = {
             text: '\u200B',
             options: {
-              ...firstPartInfo, // Inherit base props (fontFace, etc.)
-              color: bullet.color || firstPartInfo.color,
-              fontSize: bullet.fontSize || firstPartInfo.fontSize,
+              ...baseBulletOptions, // Inherit base props (fontFace, etc.) without line-break flags
+              color: bullet.color || baseBulletOptions.color,
+              fontSize: bullet.fontSize || baseBulletOptions.fontSize,
               bullet: bullet,
             },
           };

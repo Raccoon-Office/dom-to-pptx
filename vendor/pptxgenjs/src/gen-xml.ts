@@ -1492,11 +1492,6 @@ export function genXmlTextBody(slideObj: ISlideObject | TableCell): string {
       // A: Set line index
       textObj.options._lineIdx = idx;
 
-      // A.1: Add soft break if not the first run of the line.
-      if (idx > 0 && textObj.options.softBreakBefore) {
-        strSlideXml += '<a:br/>';
-      }
-
       // B: Inherit pPr-type options from parent shape's `options`
       textObj.options.align = textObj.options.align || opts.align;
       textObj.options.lineSpacing = textObj.options.lineSpacing || opts.lineSpacing;
@@ -1506,8 +1501,47 @@ export function genXmlTextBody(slideObj: ISlideObject | TableCell): string {
       textObj.options.paraSpaceBefore = textObj.options.paraSpaceBefore || opts.paraSpaceBefore;
       textObj.options.paraSpaceAfter = textObj.options.paraSpaceAfter || opts.paraSpaceAfter;
       if (idx === 0) {
-        paragraphPropXml = genXmlParagraphProperties(textObj, false);
+        const paraSource =
+          !textObj.text && textObj.options.softBreakBefore
+            ? line.find((item) => item.text || !item.options?.softBreakBefore) || textObj
+            : textObj;
+        const paraObj: TextProps =
+          paraSource === textObj
+            ? textObj
+            : {
+                ...paraSource,
+                options: {
+                  ...paraSource.options,
+                  align: textObj.options.align || paraSource.options?.align || opts.align,
+                  lineSpacing:
+                    textObj.options.lineSpacing ||
+                    paraSource.options?.lineSpacing ||
+                    opts.lineSpacing,
+                  lineSpacingMultiple:
+                    textObj.options.lineSpacingMultiple ||
+                    paraSource.options?.lineSpacingMultiple ||
+                    opts.lineSpacingMultiple,
+                  indentLevel:
+                    textObj.options.indentLevel ||
+                    paraSource.options?.indentLevel ||
+                    opts.indentLevel,
+                  paraSpaceBefore:
+                    textObj.options.paraSpaceBefore ||
+                    paraSource.options?.paraSpaceBefore ||
+                    opts.paraSpaceBefore,
+                  paraSpaceAfter:
+                    textObj.options.paraSpaceAfter ||
+                    paraSource.options?.paraSpaceAfter ||
+                    opts.paraSpaceAfter,
+                },
+              };
+        paragraphPropXml = genXmlParagraphProperties(paraObj, false);
         strSlideXml += paragraphPropXml.replace('<a:pPr></a:pPr>', '');
+      }
+
+      // B.1: Emit soft break after <a:pPr> (including leading <br> runs at idx === 0).
+      if (textObj.options.softBreakBefore) {
+        strSlideXml += '<a:br/>';
       }
       // C: Inherit any main options (color, fontSize, etc.)
       // NOTE: We only pass the text.options to genXmlTextRun (not the Slide.options),
